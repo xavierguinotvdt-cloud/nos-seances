@@ -12,7 +12,7 @@ const db = getFirestore(fb);
 // ---------- état ----------
 const S = {
   user: null, moi: null, membres: [], reglages: {}, titres: new Map(), vus: {}, envies: new Map(), communs: new Map(),
-  unsub: [], genres: { movie: [], tv: [] }, details: new Map(), livres: null,
+  unsub: [], genres: { movie: [], tv: [] }, details: new Map(), proches: new Map(), livres: null,
   q: "", dec: { titre: "", abos: true, type: "movie", genres: [], de: "", a: "", noteMin: "", tri: "popularity.desc", masquer: "tous", personne: null, page: 1 },
   env: { onglet: "commun", dispo: true }, soir: { type: "movie", court: false, qui: "deux", tirage: null },
   stats: { qui: "tous", an: "tout" }, imp: null,
@@ -427,8 +427,10 @@ function dessinerFiche(k, d, err) {
     </div>
     <div class="btns"><button class="btn" id="commun">${S.communs.has(k) ? "Retirer d'« ensemble »" : "+ À voir ensemble"}</button><button class="btn2" id="envie">${S.envies.has(k) ? "Retirer de mes envies" : "+ Mes envies"}</button></div>
     ${livre ? `<div class="info">Un livre du même titre est dans votre bibliothèque : <a href="${MP_URL}#/livre/${esc(livre.id)}">${esc(livre.title)}</a>${livre.author ? " — " + esc(livre.author) : ""}.</div>` : ""}
+    <section id="proches" style="display:flex;flex-direction:column;gap:10px" hidden></section>
     <div class="credits"><img src="https://www.themoviedb.org/assets/2/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDB">Données TMDB · plateformes JustWatch</div>
   </div>`;
+  if (S.reglages.tmdb && !err) remplirProches(k, t);
   if (!livre && S.livres === null) chargerLivres().then(() => { if (route().id === k && livreAssocie(t)) dessinerFiche(k, d, err); });
   const ecrire = (uid, data) => setDoc(doc(db, "films_users", uid, "vus", k), { ...data, majLe: serverTimestamp() }, { merge: true });
   $app.querySelectorAll("[data-statut]").forEach((b) => b.onclick = async () => {
@@ -451,6 +453,35 @@ function dessinerFiche(k, d, err) {
     else { enregistrerTitre(S.titres.get(k) || t); await setDoc(doc(db, "films_users", S.user.uid, "envies", k), { ajouteLe: serverTimestamp() }); toast("Ajouté à vos envies."); }
     setTimeout(() => dessinerFiche(k, d, err), 150);
   };
+}
+// bas de fiche : titres proches (recommandations TMDB, complétées par les titres similaires), ceux de vos abonnements d'abord
+async function chercherProches(k) {
+  const { type, id } = deCle(k);
+  const pasVus = (r) => r.results.map((x) => versTitre(x, type)).filter((t) => t.key !== k && !vuParQuelquun(t.key));
+  const liste = pasVus(await tmdb(`/${type}/${id}/recommendations`));
+  if (liste.length < 6) {
+    const genres = S.titres.get(k)?.genreIds || [];
+    const r = await tmdb(`/${type}/${id}/similar`).catch(() => ({ results: [] }));
+    r.results = r.results.filter((x) => (x.vote_count || 0) >= 50 && (x.vote_average || 0) >= 6 && (x.genre_ids || []).some((g) => genres.includes(g)));
+    for (const t of pasVus(r)) if (!liste.some((x) => x.key === t.key)) liste.push(t);
+  }
+  const res = await Promise.all(liste.slice(0, 18).map(async (t) => { try { return { ...t, badge: surAbos(await dispo(t.key))[0]?.provider_name || "" }; } catch { return { ...t, badge: "" }; } }));
+  return [...res.filter((t) => t.badge), ...res.filter((t) => !t.badge)];
+}
+function dessinerProches(k, t, liste) {
+  const z = document.getElementById("proches"); if (!z || route().id !== k) return;
+  const l = liste.filter((x) => !vuParQuelquun(x.key)).slice(0, 12);
+  z.hidden = !l.length; if (!l.length) return;
+  l.forEach((x) => { if (!S.titres.has(x.key)) { const { badge, ...titre } = x; S.titres.set(x.key, titre); } });
+  z.innerHTML = `<h2>Si vous avez aimé ${esc(t.titre)}, vous pourriez aimer…</h2><div class="rang">${l.map((x) => affiche(x, { badge: x.badge })).join("")}</div>`;
+}
+async function remplirProches(k, t) {
+  const c = S.proches.get(k);
+  if (Array.isArray(c)) return dessinerProches(k, t, c);
+  if (c) return; // recherche déjà lancée : elle dessinera le bloc à la fin
+  S.proches.set(k, true);
+  try { const l = await chercherProches(k); S.proches.set(k, l); dessinerProches(k, t, l); }
+  catch { S.proches.delete(k); }
 }
 // une envie commune vue par tout le monde quitte la liste
 function nettoyerCommun(k) { setTimeout(() => { if (S.communs.has(k) && S.membres.every((m) => vuDe(m.uid, k)?.statut === "vu")) deleteDoc(doc(db, "films_communs", k)).catch(() => { }); }, 400); }
