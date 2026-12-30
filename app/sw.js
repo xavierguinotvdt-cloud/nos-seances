@@ -8,3 +8,4 @@ self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET" || u.origin !== location.origin) return;
   e.respondWith(fetch(u.href, { cache: "no-cache", credentials: "same-origin" }).then((r) => { const c = r.clone(); caches.open(CACHE).then((x) => x.put(e.request, c)); return r; }).catch(() => caches.match(e.request)));
 });
+// v14 : copie locale des données (moins de lectures Firestore)
