@@ -199,9 +199,7 @@ onAuthStateChanged(auth, async (u) => {
     if (!m.exists()) {
       $nav.hidden = true;
       $app.innerHTML = `<div class="contenu" style="padding-top:40px"><div class="marque">Nos séances</div><div class="erreur">Ce compte n'a pas encore accès à Nos séances. Xavier peut vous ajouter depuis ses réglages.</div><button class="btn2" id="dec">Se déconnecter</button></div>`;
-      document.getElementById("dec").onclick = () => signOut(auth);
-  document.getElementById("resync").onclick = () => { localStorage.removeItem("ns-sync"); location.reload(); };
-  document.getElementById("recap").onchange = async (e) => { try { await setDoc(doc(db, "films_membres", S.user.uid), { recap: e.target.checked }, { merge: true }); S.moi.recap = e.target.checked; toast(e.target.checked ? "Récapitulatif activé." : "Récapitulatif désactivé."); } catch { toast("Réglage non enregistré."); } }; return;
+      document.getElementById("dec").onclick = () => signOut(auth); return;
     }
     S.moi = { uid: u.uid, ...m.data() };
     await demarrer();
@@ -989,6 +987,8 @@ async function vueReglages() {
     <div class="carte"><a href="#/import">Importer un historique</a><a href="${MP_URL}">Ouvrir le Marque-page</a><button class="btn2" id="dec">Se déconnecter</button></div>
     <div class="credits"><img src="https://www.themoviedb.org/assets/2/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDB">Cette appli utilise l'API TMDB sans être approuvée ni certifiée par TMDB. Plateformes : JustWatch.</div></div>`;
   document.getElementById("dec").onclick = () => signOut(auth);
+  document.getElementById("resync").onclick = () => { localStorage.removeItem("ns-sync"); location.reload(); };
+  document.getElementById("recap").onchange = async (e) => { try { await setDoc(doc(db, "films_membres", S.user.uid), { recap: e.target.checked }, { merge: true }); S.moi.recap = e.target.checked; toast(e.target.checked ? "Récapitulatif activé." : "Récapitulatif désactivé."); } catch { toast("Réglage non enregistré."); } };
   document.getElementById("okcle").onclick = async () => {
     const v = document.getElementById("cle").value.trim(); const z = document.getElementById("rescle");
     const avant = S.reglages.tmdb; S.reglages.tmdb = v;
