@@ -1,7 +1,7 @@
 // Nos séances — films et séries de la maison.
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, sendPasswordResetEmail, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, getDocs, setDoc, deleteDoc, onSnapshot, writeBatch, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, getDocs, getDocsFromCache, setDoc, deleteDoc, onSnapshot, writeBatch, serverTimestamp, query, where, Timestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { FIREBASE_CONFIG, ADMIN_EMAIL, MP_URL } from "./config.js";
 import { lireCSV, analyserNetflix, analyserGenerique, normTitre } from "./import.js";
 
@@ -200,6 +200,7 @@ onAuthStateChanged(auth, async (u) => {
       $nav.hidden = true;
       $app.innerHTML = `<div class="contenu" style="padding-top:40px"><div class="marque">Nos séances</div><div class="erreur">Ce compte n'a pas encore accès à Nos séances. Xavier peut vous ajouter depuis ses réglages.</div><button class="btn2" id="dec">Se déconnecter</button></div>`;
       document.getElementById("dec").onclick = () => signOut(auth);
+  document.getElementById("resync").onclick = () => { localStorage.removeItem("ns-sync"); location.reload(); };
   document.getElementById("recap").onchange = async (e) => { try { await setDoc(doc(db, "films_membres", S.user.uid), { recap: e.target.checked }, { merge: true }); S.moi.recap = e.target.checked; toast(e.target.checked ? "Récapitulatif activé." : "Récapitulatif désactivé."); } catch { toast("Réglage non enregistré."); } }; return;
     }
     S.moi = { uid: u.uid, ...m.data() };
@@ -210,15 +211,52 @@ onAuthStateChanged(auth, async (u) => {
   }
 });
 
+// ---------- économie de lectures Firestore ----------
+// L'offre gratuite de Firebase autorise 50 000 lectures par jour. Relire à chaque ouverture les ~1 700 titres
+// et les ~1 500 visionnages de chacun l'épuisait vite. Désormais l'appli garde une copie sur l'appareil et ne
+// demande au serveur que ce qui a changé depuis (champ majLe). Une relecture complète a lieu une fois par semaine
+// (pour voir les suppressions faites sur un autre appareil), ou à la demande dans les réglages.
+const SYNC_JOURS = 7;
+const synchroComplete = (cle) => { const t = (lsGet("ns-sync") || {})[cle]; return !t || Date.now() - t > SYNC_JOURS * 864e5; };
+const marquerSynchro = (cle) => { const o = lsGet("ns-sync") || {}; o[cle] = Date.now(); lsSet("ns-sync", o); };
+const plusRecent = (docs) => { let m = 0; for (const d of docs) { const t = d.data().majLe?.toMillis?.() || 0; if (t > m) m = t; } return m; };
+async function depuisCache(ref, cle) {
+  if (synchroComplete(cle)) return null;
+  try { const c = await getDocsFromCache(ref); return c.empty ? null : c; } catch { return null; }
+}
+// lecture unique (titres) : cache + nouveautés
+async function lireIncremental(ref, cle) {
+  const c = await depuisCache(ref, cle);
+  if (!c) { const s = await getDocs(ref); marquerSynchro(cle); return s.docs; }
+  const neufs = await getDocs(query(ref, where("majLe", ">", Timestamp.fromMillis(plusRecent(c.docs)))));
+  const m = new Map(c.docs.map((d) => [d.id, d])); neufs.docs.forEach((d) => m.set(d.id, d));
+  return [...m.values()];
+}
+// écoute en direct (visionnages) : cache + écoute des seuls changements
+async function ecouterIncremental(ref, cle, cb) {
+  const c = await depuisCache(ref, cle);
+  if (!c) return onSnapshot(ref, (s) => { if (!s.metadata.fromCache) marquerSynchro(cle); cb(new Map(s.docs.map((d) => [d.id, d.data()]))); });
+  // même objet Map partagé avec S.vus : une suppression faite ici (effacerVu) n'est pas réintroduite au changement suivant
+  const m = new Map(c.docs.map((d) => [d.id, d.data()]));
+  cb(m);
+  return onSnapshot(query(ref, where("majLe", ">", Timestamp.fromMillis(plusRecent(c.docs)))), (s) => {
+    s.docChanges().forEach((ch) => { if (ch.type === "removed") { if (!ch.doc.metadata.hasPendingWrites) m.delete(ch.doc.id); } else m.set(ch.doc.id, ch.doc.data()); });
+    cb(m);
+  });
+}
+// suppression d'un visionnage : l'écoute incrémentale ne voit pas les suppressions, on retire donc aussi la copie en mémoire
+async function effacerVu(uid, k) { await deleteDoc(doc(db, "films_users", uid, "vus", k)); S.vus[uid]?.delete(k); }
+
 async function demarrer() {
-  const [mem, reg, tit] = await Promise.all([getDocs(collection(db, "films_membres")), getDoc(doc(db, "films_config", "reglages")), getDocs(collection(db, "films_titres"))]);
+  const [mem, reg, tit] = await Promise.all([getDocs(collection(db, "films_membres")), getDoc(doc(db, "films_config", "reglages")), lireIncremental(collection(db, "films_titres"), "titres")]);
   S.membres = mem.docs.map((d) => ({ uid: d.id, ...d.data() })).sort((a, b) => (a.uid === S.user.uid ? -1 : b.uid === S.user.uid ? 1 : a.nom.localeCompare(b.nom)));
   S.reglages = reg.exists() ? reg.data() : {};
-  S.titres = new Map(tit.docs.map((d) => [d.id, { key: d.id, ...d.data() }]));
+  S.titres = new Map(tit.map((d) => [d.id, { key: d.id, ...d.data() }]));
   let prets = 0; const total = S.membres.length + 2;
   const pret = () => { if (++prets === total) rendre(); else if (prets > total) rendre(); };
   for (const m of S.membres) {
-    S.unsub.push(onSnapshot(collection(db, "films_users", m.uid, "vus"), (s) => { S.vus[m.uid] = new Map(s.docs.map((d) => [d.id, d.data()])); pret(); }));
+    ecouterIncremental(collection(db, "films_users", m.uid, "vus"), "vus-" + m.uid, (v) => { S.vus[m.uid] = v; pret(); })
+      .then((u) => S.unsub.push(u)).catch((e) => { console.error(e); S.vus[m.uid] = S.vus[m.uid] || new Map(); pret(); });
   }
   S.unsub.push(onSnapshot(collection(db, "films_users", S.user.uid, "envies"), (s) => { S.envies = new Map(s.docs.map((d) => [d.id, d.data()])); pret(); }));
   S.unsub.push(onSnapshot(collection(db, "films_communs"), (s) => { S.communs = new Map(s.docs.map((d) => [d.id, d.data()])); pret(); }));
@@ -494,7 +532,7 @@ function dessinerFiche(k, d, err) {
   const ecrire = (uid, data) => setDoc(doc(db, "films_users", uid, "vus", k), { ...data, majLe: serverTimestamp() }, { merge: true });
   $app.querySelectorAll("[data-statut]").forEach((b) => b.onclick = async () => {
     const s = b.dataset.statut;
-    if (!s) { await deleteDoc(doc(db, "films_users", S.user.uid, "vus", k)); }
+    if (!s) { await effacerVu(S.user.uid, k); }
     else { await ecrire(S.user.uid, { statut: s, vuLe: mon?.vuLe || aujourdhui(), source: mon?.source || "manuel" }); if (s === "vu" && S.envies.has(k)) await deleteDoc(doc(db, "films_users", S.user.uid, "envies", k)); }
     nettoyerCommun(k); setTimeout(() => dessinerFiche(k, d, err), 150);
   });
@@ -946,6 +984,7 @@ async function vueReglages() {
     ${aCompleter.length && S.reglages.tmdb ? `<div class="carte"><b>Compléter les fiches</b><p class="discret">${aCompleter.length} titres vus sans genre, durée ni réalisateur (utile pour les statistiques et le filtre « moins de 2 h »).</p><button class="btn2" id="compl">Compléter maintenant</button><div class="progres" hidden id="pc"><i></i></div></div>` : ""}
     ${(() => { const n = {}; for (const m of S.membres) for (const v of (S.vus[m.uid] || new Map()).values()) if (v.source === "netflix" || v.source === "fichier") n[v.source] = (n[v.source] || 0) + 1; return Object.keys(n).length ? `<div class="carte"><b>Annuler un import</b><p class="discret">Efface les visionnages ajoutés par un import (pour vous deux), afin de réimporter des listes corrigées. Les titres que vous avez notés sont conservés.</p>${Object.entries(n).map(([src, c]) => `<button class="btn2" data-annule="${src}">Effacer ${c} visionnage${c > 1 ? "s" : ""} importé${c > 1 ? "s" : ""} ${src === "netflix" ? "de Netflix" : "depuis un fichier"}</button>`).join("")}</div>` : ""; })()}
     <div class="carte"><b>Récapitulatif du lundi</b><p class="discret">Chaque lundi matin, un e-mail avec vos envies disponibles sur vos abonnements et les nouvelles saisons de vos séries${S.moi.email ? ", envoyé à " + esc(S.moi.email) : ""}.</p><label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" id="recap" ${S.moi.recap === false ? "" : "checked"} style="width:20px;height:20px">Recevoir le récapitulatif</label></div>
+    <div class="carte"><b>Synchronisation</b><p class="discret">L'appli garde une copie de vos données sur cet appareil et ne relit que ce qui a changé. Si un titre effacé sur un autre appareil apparaît encore ici, relancez une synchronisation complète.</p><button class="btn2" id="resync">Synchroniser tout maintenant</button></div>
     <div class="carte"><b>Sauvegarde</b><p class="discret">Tout ce qui est enregistré (vus, notes, envies), pour le garder ou l'ouvrir dans un tableur.</p><div class="btns"><button class="btn2" id="expcsv">Exporter en CSV</button><button class="btn2" id="expjson">Exporter en JSON</button></div></div>
     <div class="carte"><a href="#/import">Importer un historique</a><a href="${MP_URL}">Ouvrir le Marque-page</a><button class="btn2" id="dec">Se déconnecter</button></div>
     <div class="credits"><img src="https://www.themoviedb.org/assets/2/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDB">Cette appli utilise l'API TMDB sans être approuvée ni certifiée par TMDB. Plateformes : JustWatch.</div></div>`;
@@ -983,11 +1022,11 @@ async function vueReglages() {
   $app.querySelectorAll("[data-annule]").forEach((b) => b.onclick = async () => {
     const src = b.dataset.annule;
     const cibles = [];
-    for (const m of S.membres) for (const [k, v] of (S.vus[m.uid] || new Map())) if (v.source === src && !v.note) cibles.push(doc(db, "films_users", m.uid, "vus", k));
+    for (const m of S.membres) for (const [k, v] of (S.vus[m.uid] || new Map())) if (v.source === src && !v.note) cibles.push({ ref: doc(db, "films_users", m.uid, "vus", k), uid: m.uid, k });
     if (!cibles.length) return toast("Rien à effacer.");
     if (!confirm(`Effacer ${cibles.length} visionnages importés ${src === "netflix" ? "de Netflix" : "depuis un fichier"} ? Les titres notés sont gardés.`)) return;
     b.disabled = true; b.textContent = "Effacement…";
-    try { for (let j = 0; j < cibles.length; j += 400) { const lot = writeBatch(db); cibles.slice(j, j + 400).forEach((r) => lot.delete(r)); await lot.commit(); } toast(`${cibles.length} visionnages effacés.`); }
+    try { for (let j = 0; j < cibles.length; j += 400) { const lot = writeBatch(db); cibles.slice(j, j + 400).forEach((r) => lot.delete(r.ref)); await lot.commit(); cibles.slice(j, j + 400).forEach((r) => S.vus[r.uid]?.delete(r.k)); } toast(`${cibles.length} visionnages effacés.`); }
     catch (e) { toast("Effacement interrompu : " + e.message); }
     setTimeout(vueReglages, 800);
   });
